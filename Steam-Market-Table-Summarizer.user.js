@@ -3,498 +3,403 @@
 // @namespace    Violentmonkey Scripts
 // @match        https://steamcommunity.com/market/listings/*
 // @grant        none
-// @version      2.1
+// @version      2.2.0
 // @author       Cmdr Szarik
-// @description  Podsumowanie liczby elementów w tabelach Steam Market co 10 wierszy.
+// @description  Sumy co 10 poziomów cenowych dla sprzedaży i kupna na Steam Market.
+// @run-at       document-idle
 // ==/UserScript==
 
-(function () {
+(() => {
     'use strict';
 
-    const SUMMARY_CLASS = 'szarik-summary-row';
-    const LARGE_STACK_CLASS = 'szarik-large-stack';
-
-    const ROWS_PER_SECTION = 10;
-    const LARGE_STACK_LIMIT = 10;
-
-    let observer = null;
-    let calculationQueued = false;
-
+    const GROUP = 10;
+    const LARGE = 10;
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
 
     // ============================================================
-    // CSS
+    // Wygląd dopasowany do nowego Steam Market
     // ============================================================
 
-    function injectStyles() {
-        if (document.getElementById('szarik-market-summary-style')) {
+    const style = document.createElement('style');
+
+    style.textContent = `
+        table tbody tr.smts-row > td {
+            padding: 0 !important;
+            background: #233344 !important;
+            border: none !important;
+            height: auto !important;
+        }
+
+        .smts-bar {
+            display: flex;
+            align-items: baseline;
+            gap: 8px;
+            padding: 6px 10px;
+
+            box-shadow:
+                inset 0 1px #77caff29,
+                inset 2px 0 #549ac4;
+
+            background:
+                linear-gradient(
+                    95deg,
+                    #31547166,
+                    transparent 65%
+                );
+
+            color: #b6ccdf;
+            font: 400 12px/16px "Motiva Sans", Arial, sans-serif;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+
+            transition: background-color 160ms ease;
+        }
+
+        .smts-bar:hover {
+            background-color: #438dbe30;
+        }
+
+        .smts-range {
+            margin-right: auto;
+        }
+
+        .smts-bar b {
+            font-size: 13px;
+            font-weight: 600;
+            color: #83d2ff;
+        }
+
+        .smts-bar .smts-total {
+            color: #e4f2ff;
+        }
+
+        .smts-label {
+            border-left: 1px solid #aacfee40;
+            padding-left: 10px;
+        }
+
+        table tbody tr td.smts-large {
+            background: #234259 !important;
+            box-shadow: inset 2px 0 #438eba;
+        }
+
+        table tbody tr td.smts-large,
+        table tbody tr td.smts-large span {
+            color: #9cdeff !important;
+            font-weight: 600 !important;
+            font-variant-numeric: tabular-nums;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .smts-bar {
+                transition: none;
+            }
+        }
+    `;
+
+    document.head.append(style);
+
+    // ============================================================
+    // Odczytywanie ilości
+    // ============================================================
+
+    function quantity(cell) {
+        const value = cell.textContent
+            .split('/')
+            .pop()
+            .trim();
+
+        if (!/^(?:\d+|\d{1,3}(?:[\s,.'’]\d{3})+)$/.test(value)) {
+            return null;
+        }
+
+        return Number(value.replace(/\D/g, ''));
+    }
+
+    // ============================================================
+    // Tworzenie wiersza podsumowania
+    // ============================================================
+
+    function makeSummary(start, end, pl) {
+        const tr = document.createElement('tr');
+        tr.className = 'smts-row';
+
+        const bar = document.createElement('div');
+        bar.className = 'smts-bar';
+
+        function part(tag, name, text) {
+            const node = document.createElement(tag);
+
+            node.className = name;
+            node.textContent = text;
+
+            bar.append(node);
+        }
+
+        part(
+            'span',
+            'smts-range',
+            (pl ? 'Wiersze ' : 'Rows ') + start + '–' + end
+        );
+
+        part('b', 'smts-section', '');
+        part('span', 'smts-label', pl ? 'Razem' : 'Total');
+        part('b', 'smts-total', '');
+
+        tr.insertCell().append(bar);
+
+        return tr;
+    }
+
+    // ============================================================
+    // Subtelne animacje zmian wartości
+    // ============================================================
+
+    function show(node, value, previous, animate) {
+        if (node.textContent !== String(value)) {
+            node.textContent = String(value);
+        }
+
+        if (
+            !animate ||
+            motion.matches ||
+            previous == null ||
+            value === previous
+        ) {
             return;
         }
 
-        const style = document.createElement('style');
+        // Wzrost - miętowy
+        // Spadek - bursztynowy
 
-        style.id = 'szarik-market-summary-style';
+        const tint = value > previous
+            ? '#92efcb'
+            : '#ffcc94';
 
-        style.textContent = `
-            .${SUMMARY_CLASS} {
-                background-color: #303030 !important;
-                color: #85ef06 !important;
-                font-weight: bold !important;
-                text-align: right !important;
+        node.animate(
+            [
+                {
+                    color: tint,
+                    textShadow: '0 0 7px ' + tint + '88'
+                },
+                {
+                    color: tint,
+                    offset: 0.25
+                },
+                {
+                    color: getComputedStyle(node).color,
+                    textShadow: 'none'
+                }
+            ],
+            {
+                duration: 520,
+                easing: 'ease-out'
             }
-
-            .${SUMMARY_CLASS} td {
-                padding: 5px !important;
-                border-top: 1px solid #555 !important;
-                background-color: #303030 !important;
-                color: #85ef06 !important;
-            }
-
-            .${SUMMARY_CLASS} .szarik-total {
-                color: #aaa !important;
-                font-weight: normal !important;
-            }
-
-            td.${LARGE_STACK_CLASS} {
-                background-color: #2a475e !important;
-                color: #85ef06 !important;
-            }
-        `;
-
-        document.head.appendChild(style);
-    }
-
-
-    // ============================================================
-    // Helpers
-    // ============================================================
-
-    function normalizeText(text) {
-        return String(text || '')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .toLowerCase();
-    }
-
-
-    function parseCount(text) {
-        let rawText = String(text || '').trim();
-
-        // Zachowanie starego skryptu:
-        // jeśli Steam pokaże X / Y, bierzemy prawą wartość.
-        if (rawText.includes('/')) {
-            const parts = rawText.split('/');
-            rawText = parts[parts.length - 1];
-        }
-
-        const digits = rawText.replace(/[^\d]/g, '');
-
-        return parseInt(digits, 10) || 0;
-    }
-
-
-    // ============================================================
-    // Rozpoznawanie tabel Steam
-    // ============================================================
-
-    function getHeaders(table) {
-        return Array.from(
-            table.querySelectorAll('thead th')
-        ).map(th => normalizeText(th.textContent));
-    }
-
-
-    function isSteamMarketOrderTable(table) {
-        const headers = getHeaders(table);
-
-        if (headers.length < 2) {
-            return false;
-        }
-
-        const firstHeader = headers[0];
-        const lastHeader = headers[headers.length - 1];
-
-        const priceHeader =
-            firstHeader === 'cena' ||
-            firstHeader === 'price';
-
-        const quantityHeader =
-            lastHeader === 'liczba' ||
-            lastHeader === 'quantity';
-
-        return priceHeader && quantityHeader;
-    }
-
-
-    function getMarketTables() {
-        return Array.from(
-            document.querySelectorAll('table')
-        ).filter(isSteamMarketOrderTable);
-    }
-
-
-    // ============================================================
-    // Summary row
-    // ============================================================
-
-    function createSummaryRow(
-        columnCount,
-        groupIndex
-    ) {
-        const summaryRow = document.createElement('tr');
-
-        summaryRow.className = SUMMARY_CLASS;
-        summaryRow.dataset.szarikGroup = String(groupIndex);
-
-        const descriptionCell = document.createElement('td');
-
-        descriptionCell.colSpan = Math.max(
-            1,
-            columnCount - 1
         );
-
-        const valueCell = document.createElement('td');
-
-        summaryRow.appendChild(descriptionCell);
-        summaryRow.appendChild(valueCell);
-
-        return summaryRow;
     }
 
+    // ============================================================
+    // Historia wartości pomiędzy aktualizacjami Steama
+    // ============================================================
 
-    function updateSummaryRow(
-        summaryRow,
-        rangeStart,
-        rangeEnd,
-        sectionSum,
-        totalSum
-    ) {
-        const descriptionCell =
-            summaryRow.cells[0];
+    let page = location.pathname;
 
-        const valueCell =
-            summaryRow.cells[
-                summaryRow.cells.length - 1
-            ];
-
-        const description =
-            `Section summary [${rangeStart}-${rangeEnd}]:`;
-
-        const value =
-            `${sectionSum} ` +
-            `<span class="szarik-total">(Total: ${totalSum})</span>`;
-
-
-        if (
-            descriptionCell.textContent !==
-            description
-        ) {
-            descriptionCell.textContent =
-                description;
-        }
-
-
-        if (
-            valueCell.innerHTML !==
-            value
-        ) {
-            valueCell.innerHTML =
-                value;
-        }
-    }
-
+    const historyByTable = new Map();
 
     // ============================================================
     // Przetwarzanie tabeli
     // ============================================================
 
-    function processTable(table) {
-        const tbody = table.querySelector('tbody');
+    function update(table, key, pl) {
+        const body = table.tBodies[0];
 
-        if (!tbody) {
-            return;
-        }
+        if (!body) return;
 
+        const old = historyByTable.get(key) || [];
 
-        // --------------------------------------------------------
-        // Pobieramy prawdziwe wiersze Steam.
-        // Summary-row NIE są wliczane.
-        // --------------------------------------------------------
+        const summaries = [];
+        const rows = [];
 
-        const dataRows = Array.from(
-            tbody.children
-        ).filter(row =>
-            row.tagName === 'TR' &&
-            !row.classList.contains(SUMMARY_CLASS) &&
-            row.querySelector('td')
-        );
-
-
-        if (!dataRows.length) {
-            return;
-        }
-
-
-        // --------------------------------------------------------
-        // Zbieramy już istniejące summary.
-        //
-        // Nie usuwamy ich za każdym razem!
-        // Dzięki temu nie ma migania.
-        // --------------------------------------------------------
-
-        const existingSummaries =
-            new Map();
-
-        tbody.querySelectorAll(
-            `tr.${SUMMARY_CLASS}`
-        ).forEach(row => {
-            const groupIndex =
-                Number(row.dataset.szarikGroup);
+        for (const row of body.rows) {
+            if (row.classList.contains('smts-row')) {
+                summaries.push(row);
+                continue;
+            }
 
             if (
-                Number.isFinite(groupIndex)
+                row.cells.length < 2 ||
+                row.cells[0].tagName !== 'TD'
             ) {
-                existingSummaries.set(
-                    groupIndex,
-                    row
-                );
-            }
-        });
-
-
-        let totalSum = 0;
-        let sectionSum = 0;
-        let counter = 0;
-        let groupIndex = 0;
-
-
-        dataRows.forEach((row, index) => {
-            const cells =
-                Array.from(row.cells);
-
-            if (!cells.length) {
-                return;
+                continue;
             }
 
-            const countCell =
-                cells[cells.length - 1];
+            const cell = row.cells[row.cells.length - 1];
 
-            const count =
-                parseCount(
-                    countCell.textContent
-                );
+            const count = quantity(cell);
 
-
-            // ----------------------------------------------------
-            // Podświetlenie dużych paczek
-            // ----------------------------------------------------
-
-            countCell.classList.toggle(
-                LARGE_STACK_CLASS,
-                count >= LARGE_STACK_LIMIT
+            cell.classList.toggle(
+                'smts-large',
+                count >= LARGE
             );
 
-
-            // ----------------------------------------------------
-            // Sumowanie
-            // ----------------------------------------------------
-
-            totalSum += count;
-            sectionSum += count;
-            counter++;
-
-
-            // ----------------------------------------------------
-            // Summary co 10 wierszy
-            // ----------------------------------------------------
-
-            if (
-                counter ===
-                ROWS_PER_SECTION
-            ) {
-                const rangeEnd =
-                    index + 1;
-
-                const rangeStart =
-                    rangeEnd -
-                    ROWS_PER_SECTION +
-                    1;
-
-
-                let summaryRow =
-                    existingSummaries.get(
-                        groupIndex
-                    );
-
-
-                // -----------------------------------------------
-                // Jeśli Steam przebudował DOM i summary zniknęło,
-                // tworzymy je od nowa.
-                // -----------------------------------------------
-
-                if (!summaryRow) {
-                    summaryRow =
-                        createSummaryRow(
-                            cells.length,
-                            groupIndex
-                        );
-                }
-
-
-                // -----------------------------------------------
-                // Aktualizujemy TYLKO tekst/liczby.
-                // -----------------------------------------------
-
-                updateSummaryRow(
-                    summaryRow,
-                    rangeStart,
-                    rangeEnd,
-                    sectionSum,
-                    totalSum
-                );
-
-
-                // -----------------------------------------------
-                // Pilnujemy pozycji bez usuwania/re-renderowania.
-                // -----------------------------------------------
-
-                if (
-                    row.nextElementSibling !==
-                    summaryRow
-                ) {
-                    row.insertAdjacentElement(
-                        'afterend',
-                        summaryRow
-                    );
-                }
-
-
-                existingSummaries.delete(
-                    groupIndex
-                );
-
-                groupIndex++;
-
-                sectionSum = 0;
-                counter = 0;
+            if (count !== null) {
+                rows.push({ row, count });
             }
-        });
+        }
 
+        const groups = [];
 
-        // --------------------------------------------------------
-        // Jeżeli wcześniej było więcej grup niż teraz,
-        // usuwamy tylko nadmiarowe summary.
-        // --------------------------------------------------------
+        let sum = 0;
+        let total = 0;
 
-        for (
-            const summaryRow
-            of existingSummaries.values()
-        ) {
-            summaryRow.remove();
+        for (const [i, { row, count }] of rows.entries()) {
+            total += count;
+            sum += count;
+
+            if ((i + 1) % GROUP) {
+                continue;
+            }
+
+            const n = groups.length;
+
+            const tr =
+                summaries[n] ||
+                makeSummary(
+                    i + 2 - GROUP,
+                    i + 1,
+                    pl
+                );
+
+            const cell = tr.cells[0];
+
+            if (cell.colSpan !== row.cells.length) {
+                cell.colSpan = row.cells.length;
+            }
+
+            // Zachowujemy istniejący wiersz podsumowania.
+
+            if (row.nextElementSibling !== tr) {
+                row.after(tr);
+            }
+
+            // Animujemy wyłącznie zmienioną sekcję.
+
+            show(
+                tr.querySelector('.smts-section'),
+                sum,
+                old[n],
+                true
+            );
+
+            // Suma narastająca bez animacji.
+
+            show(
+                tr.querySelector('.smts-total'),
+                total,
+                null,
+                false
+            );
+
+            groups.push(sum);
+
+            sum = 0;
+        }
+
+        // Usuwamy wyłącznie nadmiarowe podsumowania.
+
+        summaries
+            .slice(groups.length)
+            .forEach(tr => tr.remove());
+
+        if (groups.length) {
+            historyByTable.set(key, groups);
         }
     }
 
-
     // ============================================================
-    // Główne przeliczenie
+    // Wykrywanie tabel Steam Market
     // ============================================================
 
-    function calculateSummaries() {
-        /*
-         * Podczas naszych zmian DOM odłączamy observer,
-         * żeby skrypt nie reagował sam na siebie.
-         */
-        if (observer) {
-            observer.disconnect();
-        }
+    function refresh() {
+        observer.disconnect();
 
         try {
-            const tables =
-                getMarketTables();
-
-            tables.forEach(
-                processTable
-            );
-        } finally {
-            startObserver();
-        }
-    }
-
-
-    // ============================================================
-    // Scheduler
-    // ============================================================
-
-    /*
-     * NIE MA już setTimeout(..., 100).
-     *
-     * queueMicrotask wykona przeliczenie praktycznie natychmiast
-     * po aktualizacji DOM przez Steam, przed następnym paintem.
-     *
-     * Jeżeli Steam wykona kilka mutacji naraz,
-     * robimy tylko jedno przeliczenie.
-     */
-    function scheduleCalculation() {
-        if (calculationQueued) {
-            return;
-        }
-
-        calculationQueued = true;
-
-        queueMicrotask(() => {
-            calculationQueued = false;
-
-            calculateSummaries();
-        });
-    }
-
-
-    // ============================================================
-    // Observer
-    // ============================================================
-
-    function startObserver() {
-        if (!document.body) {
-            return;
-        }
-
-        if (!observer) {
-            observer =
-                new MutationObserver(() => {
-                    scheduleCalculation();
-                });
-        }
-
-        observer.observe(
-            document.body,
-            {
-                childList: true,
-                subtree: true,
-                characterData: true
+            if (page !== location.pathname) {
+                historyByTable.clear();
+                page = location.pathname;
             }
-        );
+
+            const seen = new Map();
+
+            for (const table of document.querySelectorAll('table')) {
+                const header = table.tHead?.rows[0];
+
+                if (!header) continue;
+
+                const labels = Array.from(
+                    header.cells,
+                    c => c.textContent.trim().toLowerCase()
+                );
+
+                if (
+                    !['cena', 'price'].includes(labels[0]) ||
+                    !['liczba', 'ilość', 'quantity'].includes(
+                        labels.at(-1)
+                    )
+                ) {
+                    continue;
+                }
+
+                const signature = labels.join('|');
+
+                const index = seen.get(signature) || 0;
+
+                seen.set(signature, index + 1);
+
+                update(
+                    table,
+                    signature + '#' + index,
+                    labels[0] === 'cena'
+                );
+            }
+        } finally {
+            observer.observe(
+                document.body,
+                {
+                    subtree: true,
+                    childList: true,
+                    characterData: true
+                }
+            );
+        }
     }
 
-
     // ============================================================
-    // Init
+    // Automatyczne aktualizacje bez opóźnienia
     // ============================================================
 
-    function init() {
-        injectStyles();
+    const observer = new MutationObserver(changes => {
+        for (const change of changes) {
+            const el = change.target.nodeType === 1
+                ? change.target
+                : change.target.parentElement;
 
-        /*
-         * Najpierw observer, bo Steam może jeszcze dynamicznie
-         * ładować / przebudowywać orderbook.
-         */
-        startObserver();
+            if (
+                el?.closest('table') ||
+                Array.from(change.addedNodes).some(node =>
+                    node.nodeType === 1 &&
+                    (
+                        node.matches('table') ||
+                        node.querySelector('table')
+                    )
+                )
+            ) {
+                refresh();
+                return;
+            }
+        }
+    });
 
-        /*
-         * Pierwsze przeliczenie.
-         */
-        calculateSummaries();
-    }
-
-
-    init();
+    refresh();
 
 })();
